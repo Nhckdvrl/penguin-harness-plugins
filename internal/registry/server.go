@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha512"
+	_ "embed"
 	jsonv2 "encoding/json/v2"
 	"errors"
 	"fmt"
@@ -24,6 +25,9 @@ import (
 )
 
 const copyBufSize = 64 * 1024
+
+//go:embed home.html
+var homeHTML []byte
 
 var cgnatPrefix = netip.MustParsePrefix("100.64.0.0/10")
 
@@ -433,6 +437,7 @@ func NewServer(cfg Config, store *Store, logger *slog.Logger) *Server {
 		bufPool:  sync.Pool{New: func() any { b := make([]byte, copyBufSize); return &b }},
 	}
 	// Go 1.22+ ServeMux "GET ..." matches GET and HEAD and returns 405 with Allow header for other methods.
+	s.mux.HandleFunc("GET /{$}", s.handleHome)
 	s.mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
 		s.writeHealth(w, http.StatusOK)
 	})
@@ -446,6 +451,12 @@ func NewServer(cfg Config, store *Store, logger *slog.Logger) *Server {
 	s.mux.HandleFunc("GET /index", s.handleIndexRedirect)
 	s.mux.HandleFunc("GET /index/{$}", s.handleIndexRedirect)
 	s.mux.HandleFunc("GET /index/index.json", s.handleIndexJSON)
+	s.mux.HandleFunc("GET /index/v1", s.handleIndexV1Redirect)
+	s.mux.HandleFunc("GET /index/v1/{$}", s.handleIndexV1Redirect)
+	s.mux.HandleFunc("GET /index/v1/index.json", s.handleIndexJSON)
+	s.mux.HandleFunc("GET /index/v2/catalog.json", s.handleIndexV2Catalog)
+	s.mux.HandleFunc("GET /index/v2/pkg/{rest...}", s.handleIndexV2Pkg)
+	s.mux.HandleFunc("GET /index/v2/meta/{rest...}", s.handleIndexV2Meta)
 	s.mux.HandleFunc("GET /blob/mirror", s.handleMirrorQuery)
 	s.mux.HandleFunc("GET /blob/gh/{rest...}", s.makePrefixMirror("https://github.com"))
 	s.mux.HandleFunc("GET /blob/npm/{rest...}", s.makePrefixMirror("https://registry.npmjs.org"))
@@ -489,8 +500,77 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	s.mux.ServeHTTP(w, r)
 }
 
+type homeRow struct {
+	Name      string `json:"name"`
+	Version   string `json:"version"`
+	Key       string `json:"key"`
+	Size      int64  `json:"size"`
+	UpdatedAt int64  `json:"updatedAt"`
+	Latest    bool   `json:"latest"`
+}
+
+type homePayload struct {
+	IndexBytes int       `json:"indexBytes"`
+	Entries    int       `json:"entries"`
+	Rows       []homeRow `json:"rows"`
+}
+
+func (s *Server) buildHomePayload() homePayload {
+	snap := s.store.Get()
+	if snap == nil {
+		return homePayload{Rows: []homeRow{}}
+	}
+	latestIdx := make(map[string]int, len(snap.Entries))
+	for i, e := range snap.Entries {
+		if prev, ok := latestIdx[e.Name]; !ok || CompareSemver(e.Version, snap.Entries[prev].Version) > 0 {
+			latestIdx[e.Name] = i
+		}
+	}
+	rows := make([]homeRow, 0, len(snap.Entries))
+	for i, e := range snap.Entries {
+		key, _ := BlobKeyFromIntegrity(e.Integrity)
+		var size int64 = -1
+		if p, err := HotBlobPath(s.cfg.BlobsDir, key); err == nil {
+			if info, serr := os.Stat(p); serr == nil && info.Mode().IsRegular() {
+				size = info.Size()
+			}
+		}
+		rows = append(rows, homeRow{
+			Name:      e.Name,
+			Version:   e.Version,
+			Key:       key,
+			Size:      size,
+			UpdatedAt: e.UpdatedAt,
+			Latest:    latestIdx[e.Name] == i,
+		})
+	}
+	return homePayload{
+		IndexBytes: len(snap.RawJSON),
+		Entries:    len(snap.Entries),
+		Rows:       rows,
+	}
+}
+
+func (s *Server) handleHome(w http.ResponseWriter, r *http.Request) {
+	rawJSON, _ := jsonv2.Marshal(s.buildHomePayload())
+	safeJSON := bytes.ReplaceAll(rawJSON, []byte("</"), []byte("<\\/"))
+	page := bytes.Replace(homeHTML, []byte("__REGISTRY_DATA__"), safeJSON, 1)
+
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'")
+	w.WriteHeader(http.StatusOK)
+	if r.Method != http.MethodHead {
+		_, _ = w.Write(page)
+	}
+}
+
 func (s *Server) handleIndexRedirect(w http.ResponseWriter, r *http.Request) {
 	http.Redirect(w, r, "/index/index.json", http.StatusFound)
+}
+
+func (s *Server) handleIndexV1Redirect(w http.ResponseWriter, r *http.Request) {
+	http.Redirect(w, r, "/index/v1/index.json", http.StatusFound)
 }
 
 func (s *Server) writeHealth(w http.ResponseWriter, status int) {
@@ -534,14 +614,8 @@ func (s *Server) writeHealth(w http.ResponseWriter, status int) {
 	_ = jsonv2.MarshalWrite(w, resp)
 }
 
-func (s *Server) handleIndexJSON(w http.ResponseWriter, r *http.Request) {
-	snap := s.freshSnapshot()
-	if snap == nil {
-		w.Header().Set("Retry-After", "10")
-		http.Error(w, "index unavailable", http.StatusServiceUnavailable)
-		return
-	}
-	// Separate index admission pool so saturating hot blob downloads never disables /index/index.json.
+func (s *Server) serveIndexDoc(w http.ResponseWriter, r *http.Request, filename string, doc StaticDoc, updatedAt time.Time) {
+	// Separate index admission pool so saturating hot blob downloads never disables /index/* endpoints.
 	select {
 	case s.indexSem <- struct{}{}:
 		defer func() { <-s.indexSem }()
@@ -553,11 +627,71 @@ func (s *Server) handleIndexJSON(w http.ResponseWriter, r *http.Request) {
 
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-cache")
-	w.Header().Set("ETag", snap.ETag)
+	w.Header().Set("ETag", doc.ETag)
 	w.Header().Set("Access-Control-Allow-Origin", "*")
 	dw := &deadlineBodyWriter{ResponseWriter: w, stall: s.stallDuration()}
 	defer dw.finish()
-	http.ServeContent(dw, r, "index.json", snap.UpdatedAt, bytes.NewReader(snap.RawJSON))
+	http.ServeContent(dw, r, filename, updatedAt, bytes.NewReader(doc.Raw))
+}
+
+func (s *Server) handleIndexJSON(w http.ResponseWriter, r *http.Request) {
+	snap := s.freshSnapshot()
+	if snap == nil {
+		w.Header().Set("Retry-After", "10")
+		http.Error(w, "index unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	s.serveIndexDoc(w, r, "index.json", StaticDoc{Raw: snap.RawJSON, ETag: snap.ETag}, snap.UpdatedAt)
+}
+
+func (s *Server) handleIndexV2Catalog(w http.ResponseWriter, r *http.Request) {
+	snap := s.freshSnapshot()
+	if snap == nil {
+		w.Header().Set("Retry-After", "10")
+		http.Error(w, "index unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	s.serveIndexDoc(w, r, "catalog.json", snap.V2Catalog, snap.UpdatedAt)
+}
+
+func (s *Server) handleIndexV2Pkg(w http.ResponseWriter, r *http.Request) {
+	snap := s.freshSnapshot()
+	if snap == nil {
+		w.Header().Set("Retry-After", "10")
+		http.Error(w, "index unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	name, ok := strings.CutSuffix(r.PathValue("rest"), ".json")
+	if !ok || name == "" {
+		http.NotFound(w, r)
+		return
+	}
+	doc, found := snap.V2Pkg[name]
+	if !found {
+		http.NotFound(w, r)
+		return
+	}
+	s.serveIndexDoc(w, r, name+".json", doc, snap.UpdatedAt)
+}
+
+func (s *Server) handleIndexV2Meta(w http.ResponseWriter, r *http.Request) {
+	snap := s.freshSnapshot()
+	if snap == nil {
+		w.Header().Set("Retry-After", "10")
+		http.Error(w, "index unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	name, ok := strings.CutSuffix(r.PathValue("rest"), ".json")
+	if !ok || name == "" {
+		http.NotFound(w, r)
+		return
+	}
+	doc, found := snap.V2Meta[name]
+	if !found {
+		http.NotFound(w, r)
+		return
+	}
+	s.serveIndexDoc(w, r, name+".json", doc, snap.UpdatedAt)
 }
 
 func (s *Server) makePrefixMirror(targetBase string) http.HandlerFunc {
