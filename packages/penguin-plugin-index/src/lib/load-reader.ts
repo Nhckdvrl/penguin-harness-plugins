@@ -5,17 +5,25 @@
  * A published reader is the release's own bytes. The version's tarball is fetched from the
  * registry and checked against the registry's `dist.integrity` before anything in it runs,
  * unpacked into a scratch directory, and imported through the package's own `exports` entry —
- * the file a deployment of that release imports. Nothing is installed: the reader is pure (it
- * imports nothing), and one that grows a dependency fails to load here and says so, rather than
- * being judged by something that is not the release's code.
+ * the file a deployment of that release imports. Its files run as published. Nothing is
+ * installed: the packages they import (`semver`, in the chunk a reader built since
+ * penguin-harness#2037 shares with the rest of core) resolve to this checker's own copies,
+ * through a `node_modules` beside the unpacked package that is the checker's.
+ *
+ * A reader in source is a module of a checkout's TypeScript, which imports its siblings by the
+ * `.js` names its build emits (`./compatibility.js` for `compatibility.ts`) and may import
+ * packages the checkout has not installed. It is bundled into one module before it runs, so every
+ * file it reaches in the checkout comes along, whatever it is named and wherever it sits; the
+ * packages it imports resolve to this checker's own copies, as a published reader's do.
  */
 import { createHash } from "node:crypto";
 import { execFile } from "node:child_process";
 import fs from "node:fs";
 import fsp from "node:fs/promises";
 import path from "node:path";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { promisify } from "node:util";
+import { build, type BuildFailure } from "esbuild";
 import semver from "semver";
 import { fetchPackument, type Packument } from "./npm.js";
 
@@ -75,9 +83,62 @@ async function importReader(file: string): Promise<ParsePluginIndex> {
   return module.parsePluginIndex as ParsePluginIndex;
 }
 
-/** The reader a harness checkout carries in source (a `.ts` file needs a loader that runs it, as tsx does). */
-export async function sourceReader(label: string, file: string): Promise<Reader> {
-  return { label, parse: await importReader(path.resolve(file)) };
+/**
+ * Where a reader's package imports resolve. Neither a harness checkout nor an unpacked release has
+ * its dependencies installed, so they come from this checker's own, which carries each package a
+ * harness reader imports as a direct dependency: a reader that imports one the checker does not
+ * carry fails to load, naming the package and the file that imports it.
+ */
+const CHECKER_MODULES = fileURLToPath(new URL("../../node_modules", import.meta.url));
+
+/** esbuild's errors, one line each, located in the file that raised them. */
+function buildErrors(err: unknown): string {
+  const errors = (err as Partial<BuildFailure>).errors;
+  if (!Array.isArray(errors) || errors.length === 0) return errorText(err);
+  return errors
+    .map(({ text, location }) => (location ? `${location.file}:${location.line}: ${text}` : text))
+    .join("; ");
+}
+
+/**
+ * The reader a harness checkout carries in source, bundled from `file` with everything it imports
+ * into one module under `workDir`, then imported from there.
+ */
+export async function sourceReader(label: string, file: string, workDir: string): Promise<Reader> {
+  let code: string;
+  try {
+    const result = await build({
+      entryPoints: [path.resolve(file)],
+      bundle: true,
+      format: "esm",
+      platform: "node",
+      target: "node24",
+      nodePaths: [CHECKER_MODULES],
+      write: false,
+      logLevel: "silent",
+    });
+    code = result.outputFiles[0]!.text;
+  } catch (err) {
+    throw new Error(`${file} could not be bundled: ${buildErrors(err)}`);
+  }
+  const dir = await fsp.mkdtemp(path.join(workDir, "source-"));
+  const bundled = path.join(dir, "reader.mjs");
+  await fsp.writeFile(bundled, code);
+  return { label, parse: await importReader(bundled) };
+}
+
+/**
+ * Gives an unpacked package this checker's `node_modules`, so the package imports in its files
+ * resolve to the checker's copies while the files themselves run as published. A junction on
+ * Windows, which takes no privilege to create; a symbolic link elsewhere. A package that ships its
+ * own `node_modules` (bundled dependencies) keeps it.
+ */
+async function linkCheckerModules(root: string): Promise<void> {
+  try {
+    await fsp.symlink(CHECKER_MODULES, path.join(root, "node_modules"), "junction");
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
+  }
 }
 
 /** Downloads, verifies and unpacks one published version, and imports its reader. */
@@ -109,6 +170,7 @@ async function publishedReader(
   await fsp.writeFile(path.join(dir, "reader.tgz"), bytes);
   await execFileAsync("tar", ["-xzf", "reader.tgz", "package"], { cwd: dir });
   const root = path.join(dir, "package");
+  await linkCheckerModules(root);
 
   const manifest = JSON.parse(fs.readFileSync(path.join(root, "package.json"), "utf8")) as {
     exports?: Record<string, unknown>;
